@@ -206,6 +206,35 @@ jobs:
           cp dist/worker.js pages-dist/_worker.js
           cp dist/quickjs.wasm pages-dist/quickjs.wasm
 
+      - name: Configure Pages bindings
+        if: steps.check.outputs.needed == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PAGES_PROJECT_NAME: ${{ secrets.PAGES_PROJECT_NAME }}
+          KV_NAMESPACE_ID: ${{ secrets.KV_NAMESPACE_ID }}
+        run: |
+          echo "Configuring Pages project: ${PAGES_PROJECT_NAME}"
+          BODY=$(jq -n --arg kv "$KV_NAMESPACE_ID" '{
+            deployment_configs: {
+              production: {
+                env_vars: { SCRIPT_ENGINE: { value: "quickjs", type: "plain_text" } },
+                kv_namespaces: [ { name: "SUB_STORE_DATA", namespace_id: $kv } ]
+              }
+            }
+          }')
+          RESP=$(curl -s -X PATCH \
+            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PAGES_PROJECT_NAME}" \
+            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            -H "Content-Type: application/json" \
+            -d "$BODY")
+          SUCCESS=$(echo "$RESP" | jq -r '.success // false')
+          if [ "$SUCCESS" = "true" ]; then
+            echo "Pages bindings set: KV SUB_STORE_DATA + SCRIPT_ENGINE"
+          else
+            echo "::error::Failed to set Pages bindings: $(echo "$RESP" | jq -r '.errors // []')"
+            exit 1
+          fi
       - name: Deploy Pages
         id: pages
         if: steps.check.outputs.needed == 'true'
@@ -223,37 +252,6 @@ jobs:
           URL=$(grep -oE 'https://[^ ]+\.pages\.dev' /tmp/pages-deploy.log | tail -1)
           echo "url=$URL" >> "$GITHUB_OUTPUT"
           echo "Pages deployment URL: $URL"
-
-      - name: Set Pages environment variables
-        if: steps.check.outputs.needed == 'true'
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          PAGES_PROJECT_NAME: ${{ secrets.PAGES_PROJECT_NAME }}
-        run: |
-          echo "Setting SCRIPT_ENGINE=quickjs for Pages project: ${PAGES_PROJECT_NAME}"
-          RESP=$(curl -s -X PATCH \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PAGES_PROJECT_NAME}" \
-            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d '{
-              "deployment_configs": {
-                "production": {
-                  "env_vars": {
-                    "SCRIPT_ENGINE": {
-                      "value": "quickjs",
-                      "type": "plain_text"
-                    }
-                  }
-                }
-              }
-            }')
-          SUCCESS=$(echo "$RESP" | jq -r '.success // false')
-          if [ "$SUCCESS" = "true" ]; then
-            echo "Pages environment variables set successfully"
-          else
-            echo "::warning::Failed to set Pages environment variables: $(echo "$RESP" | jq -r '.errors // []')"
-          fi
 
       - name: Health check
         if: steps.check.outputs.needed == 'true'
