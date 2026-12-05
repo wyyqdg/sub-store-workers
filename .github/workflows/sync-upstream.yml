@@ -178,7 +178,7 @@ jobs:
           id = "__KV_ID__"
 
           [triggers]
-          crons = ["55 15 * * *", "0 4 * * *"]
+          crons = ["55 15 * * *"]
 
           [vars]
           SCRIPT_ENGINE = "quickjs"
