@@ -214,27 +214,33 @@ jobs:
           PAGES_PROJECT_NAME: ${{ secrets.PAGES_PROJECT_NAME }}
           KV_NAMESPACE_ID: ${{ secrets.KV_NAMESPACE_ID }}
         run: |
-          echo "Configuring Pages project: ${PAGES_PROJECT_NAME}"
-          BODY=$(jq -n --arg kv "$KV_NAMESPACE_ID" '{
-            deployment_configs: {
-              production: {
-                env_vars: { SCRIPT_ENGINE: { value: "quickjs", type: "plain_text" } },
-                kv_namespaces: [ { name: "SUB_STORE_DATA", namespace_id: $kv } ]
-              }
-            }
-          }')
-          RESP=$(curl -s -X PATCH \
-            "https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PAGES_PROJECT_NAME}" \
-            -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
-            -H "Content-Type: application/json" \
-            -d "$BODY")
-          SUCCESS=$(echo "$RESP" | jq -r '.success // false')
-          if [ "$SUCCESS" = "true" ]; then
-            echo "Pages bindings set: KV SUB_STORE_DATA + SCRIPT_ENGINE"
-          else
-            echo "::error::Failed to set Pages bindings: $(echo "$RESP" | jq -r '.errors // []')"
+          set -u
+          API="https://api.cloudflare.com/client/v4/accounts/${CLOUDFLARE_ACCOUNT_ID}/pages/projects/${PAGES_PROJECT_NAME}"
+          patch() {
+            label="$1"; body="$2"
+            echo "--- attempt: $label"
+            echo "$body"
+            RESP=$(curl -s -X PATCH "$API" \
+              -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+              -H "Content-Type: application/json" \
+              --data "$body")
+            echo "$RESP" | jq -c '{success: .success, errors: .errors}' 2>/dev/null || echo "$RESP"
+            echo "$RESP" | jq -e '.success == true' >/dev/null 2>&1
+          }
+          B1=$(jq -n --arg kv "$KV_NAMESPACE_ID" '{deployment_configs:{production:{kv_namespaces:{SUB_STORE_DATA:{namespace_id:$kv}},env_vars:{SCRIPT_ENGINE:{value:"quickjs",type:"plain_text"}}}}}')
+          B2=$(jq -n --arg kv "$KV_NAMESPACE_ID" '{deployment_configs:{production:{kv_namespaces:{SUB_STORE_DATA:{namespace_id:$kv}}}}}')
+          B3=$(jq -n --arg kv "$KV_NAMESPACE_ID" '{deployment_configs:{production:{kv_namespaces:[{binding:"SUB_STORE_DATA",namespace_id:$kv}],env_vars:{SCRIPT_ENGINE:{value:"quickjs",type:"plain_text"}}}}}')
+          ok=0
+          if patch "map+env" "$B1"; then ok=1; echo "bindings applied via map+env"; fi
+          if [ "$ok" != "1" ] && patch "map" "$B2"; then ok=1; echo "bindings applied via map"; fi
+          if [ "$ok" != "1" ] && patch "array-binding" "$B3"; then ok=1; echo "bindings applied via array-binding"; fi
+          if [ "$ok" != "1" ]; then
+            echo "::error::All Pages binding payload shapes were rejected"
             exit 1
           fi
+          curl -s "$API" -H "Authorization: Bearer ${CLOUDFLARE_API_TOKEN}" \
+            | jq -c '.result.deployment_configs.production | {kv_namespaces, env_vars}'
+
       - name: Deploy Pages
         id: pages
         if: steps.check.outputs.needed == 'true'
