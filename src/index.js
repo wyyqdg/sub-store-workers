@@ -88,12 +88,45 @@ registerParserRoutes($app);
 registerLogRoutes($app);
 registerAgeRoutes($app);
 
+// 判断某个 cron 表达式（支持 * , - /）是否命中给定时间（UTC）
+function cronMatches(expr, date) {
+    const parts = String(expr || '').trim().split(/\s+/);
+    if (parts.length < 5) return false;
+    const fieldMatch = (pat, v) => {
+        if (!pat || pat === '*' || pat === '?') return true;
+        for (const seg of pat.split(',')) {
+            if (seg.indexOf('/') !== -1) {
+                const [b, st] = seg.split('/');
+                const start = b === '*' ? 0 : parseInt(b, 10);
+                const step = parseInt(st, 10) || 1;
+                if (v >= start && (v - start) % step === 0) return true;
+            } else if (seg.indexOf('-') !== -1) {
+                const [a, b] = seg.split('-').map((x) => parseInt(x, 10));
+                if (v >= a && v <= b) return true;
+            } else if (parseInt(seg, 10) === v) return true;
+        }
+        return false;
+    };
+    return (
+        fieldMatch(parts[0], date.getUTCMinutes()) &&
+        fieldMatch(parts[1], date.getUTCHours())
+    );
+}
+
 export default {
-    // 定时同步
+    // 定时任务：先看是不是「Gist 备份定时下载」的时点，否则走原有的 artifact 同步
     async scheduled(event, env, ctx) {
         const kvError = validateKVBinding(env);
         if (kvError) {
             console.error(`[Cron] ${kvError.message}`);
+            return;
+        }
+        const when = new Date(event?.scheduledTime || Date.now());
+        const dlEnabled =
+            String(env.SUB_STORE_GIST_DOWNLOAD_ENABLED || '').toLowerCase() === 'true';
+        const dlCron = env.SUB_STORE_GIST_DOWNLOAD_CRON || '0 4 * * *';
+        if (dlEnabled && cronMatches(dlCron, when)) {
+            ctx.waitUntil(cronGistDownload(env));
             return;
         }
         ctx.waitUntil(cronSyncArtifacts(env));
@@ -246,6 +279,43 @@ function validateKVBinding(env) {
 }
 
 /** 定时同步 artifacts 到 Gist */
+// 定时从 Gist 还原备份；失败自动回滚到还原前的状态
+async function cronGistDownload(env) {
+    let snapshot = null;
+    try {
+        globalThis.__workerEnv = env;
+        await $.initFromKV(env.SUB_STORE_DATA);
+        $.workerEnv = env;
+
+        const settings = $.read(SETTINGS_KEY);
+        if (!settings?.gistToken) {
+            console.log('[Cron][Download] 未配置 GitHub Token，跳过还原');
+            return;
+        }
+        if (!settings?.githubUser && !settings?.syncPlatform) {
+            console.log('[Cron][Download] 未配置 GitHub 用户，跳过还原');
+            return;
+        }
+
+        console.log('[Cron][Download] 正在从 Gist 还原备份...');
+        snapshot = JSON.stringify($.cache);
+        await gistBackupAction('download', env.SUB_STORE_GIST_DOWNLOAD_KEEP);
+        console.log('[Cron][Download] 还原完成');
+    } catch (e) {
+        console.error(`[Cron][Download] 还原失败: ${e.message ?? e}`);
+        if (snapshot) {
+            try {
+                $.cache = JSON.parse(snapshot);
+                $._dirty = true;
+                await $.persistCache();
+                console.log('[Cron][Download] 已回滚到还原前状态');
+            } catch (err) {
+                console.error(`[Cron][Download] 回滚失败: ${err.message ?? err}`);
+            }
+        }
+    }
+}
+
 async function cronSyncArtifacts(env) {
     try {
         globalThis.__workerEnv = env;
