@@ -253,17 +253,27 @@ jobs:
       - name: Health check
         if: steps.check.outputs.needed == 'true'
         run: |
-          URL="https://sub-store-workers.${{ secrets.WORKERS_SUBDOMAIN }}.workers.dev"
-          for i in 1 2 3; do
-            sleep 10
-            CODE=$(curl -s -o /dev/null -w "%{http_code}" "$URL/")
-            echo "Attempt $i: HTTP $CODE"
-            if [ "$CODE" = "200" ] || [ "$CODE" = "302" ] || [ "$CODE" = "404" ]; then
-              echo "Worker is alive"
-              exit 0
-            fi
-          done
-          echo "Worker health check failed"
+          check() {
+            url="$1"; label="$2"
+            for i in 1 2 3 4 5; do
+              sleep 8
+              code=$(curl -sS --max-time 20 -o /dev/null -w "%{http_code}" "$url/" 2>/tmp/hc.err || echo 000)
+              echo "$label attempt $i: HTTP $code"
+              case "$code" in
+                200|301|302|401|403|404) echo "$label is alive"; return 0 ;;
+              esac
+            done
+            [ -s /tmp/hc.err ] && echo "$label last error: $(head -c 200 /tmp/hc.err)"
+            return 1
+          }
+
+          WORKER_URL="https://sub-store-workers.${{ secrets.WORKERS_SUBDOMAIN }}.workers.dev"
+          PAGES_URL="https://${{ secrets.PAGES_PROJECT_NAME }}.pages.dev"
+
+          if check "$WORKER_URL" "Worker"; then exit 0; fi
+          echo "::warning::Worker URL unreachable (workers.dev unregistered or blocked), falling back to Pages"
+          if check "$PAGES_URL" "Pages"; then exit 0; fi
+          echo "::error::Neither Worker nor Pages endpoint responded"
           exit 1
 
       - name: Write job summary
